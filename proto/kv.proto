@@ -1,0 +1,18 @@
+syntax = "proto3";
+package kv;
+option go_package = "github.com/yourname/raft-kv/proto/kvpb";
+
+message GetRequest  { string key = 1; string request_id = 2; int32 client_id = 3; }
+message GetResponse { string value = 1; bool found = 2; string error = 3; }
+
+message PutRequest  { string key = 1; string value = 2; string request_id = 3; int32 client_id = 4; }
+message PutResponse { string error = 1; }
+
+message DeleteRequest  { string key = 1; string request_id = 2; int32 client_id = 3; }
+message DeleteResponse { string error = 1; }
+
+service KVService {
+  rpc Get(GetRequest)       returns (GetResponse);
+  rpc Put(PutRequest)       returns (PutResponse);
+  rpc Delete(DeleteRequest) returns (DeleteResponse);
+}

@@ -1,0 +1,21 @@
+# Cluster configuration for a 3-node local setup.
+# Each node runs on a different port pair: raft port and kv port.
+nodes:
+  - id: 0
+    raft_addr: "localhost:7000"
+    kv_addr:   "localhost:8000"
+  - id: 1
+    raft_addr: "localhost:7001"
+    kv_addr:   "localhost:8001"
+  - id: 2
+    raft_addr: "localhost:7002"
+    kv_addr:   "localhost:8002"
+
+timeouts:
+  election_timeout_min_ms:   150
+  election_timeout_range_ms: 150
+  heartbeat_interval_ms:     50
+
+snapshot:
+  threshold_bytes: 8388608   # 8 MB
+  data_dir: "./data"
