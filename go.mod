@@ -1,4 +1,4 @@
-module github.com/yourname/raft-kv
+module github.com/rahul-challa/Raft-KV-Store
 
 go 1.25.4
 

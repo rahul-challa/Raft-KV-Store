@@ -2,87 +2,101 @@ package kvserver
 
 import (
 	"context"
+	crand "crypto/rand"
+	"encoding/hex"
+	"errors"
 	"fmt"
 	"math/rand"
 	"sync/atomic"
 	"time"
 
-	pb "github.com/yourname/raft-kv/proto/kvpb"
+	pb "github.com/rahul-challa/Raft-KV-Store/proto/kvpb"
 )
 
 var globalClientID int32
 
-// Client is a smart KV client that tracks the current leader and retries on redirect.
+// ErrUnavailable means no leader confirmed the request in time. A write that
+// returns it may still take effect later.
+var ErrUnavailable = errors.New("cluster unavailable: no leader confirmed the request")
+
+// Client is a KV client that finds the leader and retries. Use one per goroutine.
 type Client struct {
+	RPCTimeout time.Duration // limit for one attempt
+	Timeout    time.Duration // limit for all attempts; 0 retries forever
+
 	servers  []pb.KVServiceClient
 	leader   int
 	clientID int32
+	session  string // unique per client, across processes
 	seq      int64
 }
 
 func NewClient(servers []pb.KVServiceClient) *Client {
 	return &Client{
-		servers:  servers,
-		leader:   rand.Intn(len(servers)),
-		clientID: atomic.AddInt32(&globalClientID, 1),
+		RPCTimeout: 3 * time.Second,
+		servers:    servers,
+		leader:     rand.Intn(len(servers)),
+		clientID:   atomic.AddInt32(&globalClientID, 1),
+		session:    newSession(),
 	}
 }
 
 func (c *Client) nextRequestID() string {
 	seq := atomic.AddInt64(&c.seq, 1)
-	return fmt.Sprintf("%d-%d", c.clientID, seq)
+	return fmt.Sprintf("%s-%d", c.session, seq)
+}
+
+func newSession() string {
+	b := make([]byte, 12)
+	if _, err := crand.Read(b); err != nil {
+		panic(err)
+	}
+	return hex.EncodeToString(b)
 }
 
 func (c *Client) Get(key string) (string, bool, error) {
 	req := &pb.GetRequest{Key: key, ClientId: c.clientID, RequestId: c.nextRequestID()}
-	for {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		reply, err := c.servers[c.leader].Get(ctx, req)
-		cancel()
-		if err != nil || reply.Error == "not leader" || reply.Error == "timeout" {
-			c.leader = (c.leader + 1) % len(c.servers)
-			time.Sleep(10 * time.Millisecond)
-			continue
-		}
-		if reply.Error != "" {
-			return "", false, fmt.Errorf("%s", reply.Error)
-		}
-		return reply.Value, reply.Found, nil
-	}
+	var reply *pb.GetResponse
+	err := c.retry(func(ctx context.Context, s pb.KVServiceClient) (msg string, err error) {
+		reply, err = s.Get(ctx, req)
+		return reply.GetError(), err
+	})
+	return reply.GetValue(), reply.GetFound(), err
 }
 
 func (c *Client) Put(key, value string) error {
 	req := &pb.PutRequest{Key: key, Value: value, ClientId: c.clientID, RequestId: c.nextRequestID()}
-	for {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		reply, err := c.servers[c.leader].Put(ctx, req)
-		cancel()
-		if err != nil || reply.Error == "not leader" || reply.Error == "timeout" {
-			c.leader = (c.leader + 1) % len(c.servers)
-			time.Sleep(10 * time.Millisecond)
-			continue
-		}
-		if reply.Error != "" {
-			return fmt.Errorf("%s", reply.Error)
-		}
-		return nil
-	}
+	return c.retry(func(ctx context.Context, s pb.KVServiceClient) (string, error) {
+		reply, err := s.Put(ctx, req)
+		return reply.GetError(), err
+	})
 }
 
 func (c *Client) Delete(key string) error {
 	req := &pb.DeleteRequest{Key: key, ClientId: c.clientID, RequestId: c.nextRequestID()}
+	return c.retry(func(ctx context.Context, s pb.KVServiceClient) (string, error) {
+		reply, err := s.Delete(ctx, req)
+		return reply.GetError(), err
+	})
+}
+
+// retry sends the same request to one server after another until a leader applies it.
+func (c *Client) retry(send func(context.Context, pb.KVServiceClient) (string, error)) error {
+	start := time.Now()
 	for {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		reply, err := c.servers[c.leader].Delete(ctx, req)
+		ctx, cancel := context.WithTimeout(context.Background(), c.RPCTimeout)
+		msg, err := send(ctx, c.servers[c.leader])
 		cancel()
-		if err != nil || reply.Error == "not leader" || reply.Error == "timeout" {
-			c.leader = (c.leader + 1) % len(c.servers)
-			time.Sleep(10 * time.Millisecond)
-			continue
+		if err == nil && msg == "" {
+			return nil
 		}
-		if reply.Error != "" {
-			return fmt.Errorf("%s", reply.Error)
+		if err == nil && msg != errNotLeader && msg != errTimeout {
+			return errors.New(msg)
 		}
-		return nil
+		if c.Timeout > 0 && time.Since(start) >= c.Timeout {
+			return ErrUnavailable
+		}
+		c.leader = (c.leader + 1) % len(c.servers)
+		time.Sleep(10 * time.Millisecond)
 	}
 }

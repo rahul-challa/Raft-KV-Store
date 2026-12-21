@@ -4,13 +4,17 @@ import (
 	"bytes"
 	"context"
 	"encoding/gob"
+	"fmt"
+	"strconv"
+	"strings"
 	"sync"
 
-	"github.com/yourname/raft-kv/internal/raft"
-	pb "github.com/yourname/raft-kv/proto/kvpb"
+	"github.com/rahul-challa/Raft-KV-Store/internal/raft"
+	pb "github.com/rahul-challa/Raft-KV-Store/proto/kvpb"
 )
 
-const defaultSnapshotThreshold = 8 * 1024 * 1024 // 8 MB raft state
+// Every write persists the whole remaining log, so this bounds the cost of a write.
+const defaultSnapshotThreshold = 1024 * 1024 // 1 MB raft state
 
 // Op is the command written into the Raft log.
 type Op struct {
@@ -19,6 +23,17 @@ type Op struct {
 	Value     string
 	ClientID  int32
 	RequestID string
+}
+
+const (
+	errNotLeader = "not leader"
+	errTimeout   = "timeout"
+)
+
+// waiter is a client request blocked until its log entry is applied.
+type waiter struct {
+	term int64
+	ch   chan result
 }
 
 type result struct {
@@ -34,16 +49,16 @@ type KVServer struct {
 	rf      *raft.Raft
 	applyCh chan raft.ApplyMsg
 
-	store   map[string]string    // actual KV data
-	dedup   map[int32]string     // clientID -> last applied requestID (exactly-once)
-	waiters map[int64]chan result // logIndex -> notify channel
+	store   map[string]string // actual KV data
+	dedup   map[string]int64  // client session -> last applied sequence number
+	waiters map[int64]*waiter // log index -> blocked request
 
 	persister         raft.IPersister
 	snapshotThreshold int
 	lastApplied       int64
 }
 
-// SetSnapshotThreshold overrides the default 8 MB threshold. Useful in tests.
+// SetSnapshotThreshold overrides the default 1 MB threshold. Useful in tests.
 func (kv *KVServer) SetSnapshotThreshold(n int) {
 	kv.mu.Lock()
 	defer kv.mu.Unlock()
@@ -56,8 +71,8 @@ func NewKVServer(rf *raft.Raft, persister raft.IPersister, applyCh chan raft.App
 		applyCh:           applyCh,
 		persister:         persister,
 		store:             make(map[string]string),
-		dedup:             make(map[int32]string),
-		waiters:           make(map[int64]chan result),
+		dedup:             make(map[string]int64),
+		waiters:           make(map[int64]*waiter),
 		snapshotThreshold: defaultSnapshotThreshold,
 	}
 	// Restore from snapshot on restart.
@@ -69,149 +84,150 @@ func NewKVServer(rf *raft.Raft, persister raft.IPersister, applyCh chan raft.App
 }
 
 func (kv *KVServer) Get(ctx context.Context, req *pb.GetRequest) (*pb.GetResponse, error) {
-	op := Op{Type: "GET", Key: req.Key, ClientID: req.ClientId, RequestID: req.RequestId}
-	index, _, isLeader := kv.rf.Start(encode(op))
-	if !isLeader {
-		return &pb.GetResponse{Error: "not leader"}, nil
-	}
-	ch := kv.registerWaiter(index)
-	select {
-	case res := <-ch:
-		if res.err != "" {
-			return &pb.GetResponse{Error: res.err}, nil
-		}
-		return &pb.GetResponse{Value: res.value, Found: res.found}, nil
-	case <-ctx.Done():
-		kv.removeWaiter(index)
-		return &pb.GetResponse{Error: "timeout"}, nil
-	}
+	res := kv.submit(ctx, Op{Type: "GET", Key: req.Key, ClientID: req.ClientId, RequestID: req.RequestId})
+	return &pb.GetResponse{Value: res.value, Found: res.found, Error: res.err}, nil
 }
 
 func (kv *KVServer) Put(ctx context.Context, req *pb.PutRequest) (*pb.PutResponse, error) {
-	op := Op{Type: "PUT", Key: req.Key, Value: req.Value, ClientID: req.ClientId, RequestID: req.RequestId}
-	index, _, isLeader := kv.rf.Start(encode(op))
-	if !isLeader {
-		return &pb.PutResponse{Error: "not leader"}, nil
-	}
-	ch := kv.registerWaiter(index)
-	select {
-	case res := <-ch:
-		return &pb.PutResponse{Error: res.err}, nil
-	case <-ctx.Done():
-		kv.removeWaiter(index)
-		return &pb.PutResponse{Error: "timeout"}, nil
-	}
+	res := kv.submit(ctx, Op{Type: "PUT", Key: req.Key, Value: req.Value, ClientID: req.ClientId, RequestID: req.RequestId})
+	return &pb.PutResponse{Error: res.err}, nil
 }
 
 func (kv *KVServer) Delete(ctx context.Context, req *pb.DeleteRequest) (*pb.DeleteResponse, error) {
-	op := Op{Type: "DELETE", Key: req.Key, ClientID: req.ClientId, RequestID: req.RequestId}
-	index, _, isLeader := kv.rf.Start(encode(op))
+	res := kv.submit(ctx, Op{Type: "DELETE", Key: req.Key, ClientID: req.ClientId, RequestID: req.RequestId})
+	return &pb.DeleteResponse{Error: res.err}, nil
+}
+
+// submit replicates op and waits for it to be applied. The lock is held from
+// Start until the waiter is registered so the entry cannot be applied in between.
+func (kv *KVServer) submit(ctx context.Context, op Op) result {
+	kv.mu.Lock()
+	index, term, isLeader := kv.rf.Start(encode(op))
 	if !isLeader {
-		return &pb.DeleteResponse{Error: "not leader"}, nil
+		kv.mu.Unlock()
+		return result{err: errNotLeader}
 	}
-	ch := kv.registerWaiter(index)
+	kv.finish(index, result{err: errNotLeader}) // an older entry at this index was overwritten
+	w := &waiter{term: term, ch: make(chan result, 1)}
+	kv.waiters[index] = w
+	kv.mu.Unlock()
+
 	select {
-	case res := <-ch:
-		return &pb.DeleteResponse{Error: res.err}, nil
+	case res := <-w.ch:
+		return res
 	case <-ctx.Done():
-		kv.removeWaiter(index)
-		return &pb.DeleteResponse{Error: "timeout"}, nil
+		kv.mu.Lock()
+		if kv.waiters[index] == w {
+			delete(kv.waiters, index)
+		}
+		kv.mu.Unlock()
+		return result{err: errTimeout}
 	}
 }
 
-func (kv *KVServer) registerWaiter(index int64) chan result {
-	kv.mu.Lock()
-	defer kv.mu.Unlock()
-	ch := make(chan result, 1)
-	kv.waiters[index] = ch
-	return ch
-}
-
-func (kv *KVServer) removeWaiter(index int64) {
-	kv.mu.Lock()
-	defer kv.mu.Unlock()
-	delete(kv.waiters, index)
+// finish delivers res to the request waiting on index, if there is one.
+func (kv *KVServer) finish(index int64, res result) {
+	if w, ok := kv.waiters[index]; ok {
+		w.ch <- res // buffered, and each waiter is sent to once
+		delete(kv.waiters, index)
+	}
 }
 
 func (kv *KVServer) applier() {
 	for msg := range kv.applyCh {
-		if msg.SnapshotValid {
-			kv.mu.Lock()
-			kv.restoreSnapshot(msg.Snapshot)
-			kv.lastApplied = msg.SnapshotIndex
-			kv.mu.Unlock()
-			continue
-		}
-		if !msg.CommandValid {
-			continue
-		}
-
-		op := decode(msg.Command)
 		kv.mu.Lock()
-
-		var res result
-		if kv.dedup[op.ClientID] != op.RequestID {
-			switch op.Type {
-			case "PUT":
-				kv.store[op.Key] = op.Value
-			case "DELETE":
-				delete(kv.store, op.Key)
-			case "GET":
-				v, ok := kv.store[op.Key]
-				res.value = v
-				res.found = ok
+		if msg.SnapshotValid {
+			if msg.SnapshotIndex > kv.lastApplied {
+				kv.restoreSnapshot(msg.Snapshot)
+				for index := range kv.waiters {
+					if index <= kv.lastApplied {
+						// Outcome unknown here. A retry is safe because of deduplication.
+						kv.finish(index, result{err: errNotLeader})
+					}
+				}
 			}
-			kv.dedup[op.ClientID] = op.RequestID
-		} else if op.Type == "GET" {
-			v, ok := kv.store[op.Key]
-			res.value = v
-			res.found = ok
-		}
+		} else if msg.CommandValid && msg.CommandIndex > kv.lastApplied {
+			var res result
+			if len(msg.Command) > 0 { // empty: written by a new leader, not a client
+				res = kv.apply(decode(msg.Command))
+			}
+			if w, ok := kv.waiters[msg.CommandIndex]; ok && w.term != msg.CommandTerm {
+				// A different leader's entry was committed at this index instead.
+				res = result{err: errNotLeader}
+			}
+			kv.lastApplied = msg.CommandIndex
+			kv.finish(msg.CommandIndex, res)
 
-		kv.lastApplied = msg.CommandIndex
-		if ch, ok := kv.waiters[msg.CommandIndex]; ok {
-			ch <- res
-			delete(kv.waiters, msg.CommandIndex)
-		}
-
-		if kv.persister.RaftStateSize() >= kv.snapshotThreshold {
-			kv.takeSnapshot(msg.CommandIndex)
+			if kv.persister.RaftStateSize() >= kv.snapshotThreshold {
+				kv.rf.Snapshot(kv.lastApplied, kv.encodeSnapshot())
+			}
 		}
 		kv.mu.Unlock()
 	}
 }
 
-func (kv *KVServer) takeSnapshot(index int64) {
-	snap := encodeSnapshot(kv.store, kv.dedup)
-	kv.rf.Snapshot(index, snap)
+func (kv *KVServer) apply(op Op) result {
+	if op.Type == "GET" {
+		v, ok := kv.store[op.Key]
+		return result{value: v, found: ok}
+	}
+	session, seq := parseRequestID(op)
+	if seq <= kv.dedup[session] {
+		return result{} // already applied
+	}
+	kv.dedup[session] = seq
+	switch op.Type {
+	case "PUT":
+		kv.store[op.Key] = op.Value
+	case "DELETE":
+		delete(kv.store, op.Key)
+	}
+	return result{}
 }
 
-func (kv *KVServer) restoreSnapshot(data []byte) {
-	store, dedup := decodeSnapshot(data)
-	kv.store = store
-	kv.dedup = dedup
+// parseRequestID splits "<session>-<seq>". Sequence numbers are compared rather
+// than matched, so a late copy of an old request is recognised even after newer
+// ones. An ID without a sequence number is treated as a session of its own.
+func parseRequestID(op Op) (string, int64) {
+	if i := strings.LastIndexByte(op.RequestID, '-'); i >= 0 {
+		if seq, err := strconv.ParseInt(op.RequestID[i+1:], 10, 64); err == nil && seq > 0 {
+			return fmt.Sprintf("%d/%s", op.ClientID, op.RequestID[:i]), seq
+		}
+	}
+	return fmt.Sprintf("%d//%s", op.ClientID, op.RequestID), 1
+}
+
+// Snapshot copies the store as applied on this node. It is not a linearizable read.
+func (kv *KVServer) Snapshot() map[string]string {
+	kv.mu.Lock()
+	defer kv.mu.Unlock()
+	out := make(map[string]string, len(kv.store))
+	for k, v := range kv.store {
+		out[k] = v
+	}
+	return out
 }
 
 type snapshotData struct {
 	Store map[string]string
-	Dedup map[int32]string
+	Dedup map[string]int64
+	Index int64 // last log index included
 }
 
-func encodeSnapshot(store map[string]string, dedup map[int32]string) []byte {
+func (kv *KVServer) encodeSnapshot() []byte {
 	var buf bytes.Buffer
-	enc := gob.NewEncoder(&buf)
-	if err := enc.Encode(snapshotData{Store: store, Dedup: dedup}); err != nil {
+	if err := gob.NewEncoder(&buf).Encode(snapshotData{Store: kv.store, Dedup: kv.dedup, Index: kv.lastApplied}); err != nil {
 		panic(err)
 	}
 	return buf.Bytes()
 }
 
-func decodeSnapshot(data []byte) (map[string]string, map[int32]string) {
-	var sd snapshotData
-	if err := gob.NewDecoder(bytes.NewBuffer(data)).Decode(&sd); err != nil {
-		return make(map[string]string), make(map[int32]string)
+func (kv *KVServer) restoreSnapshot(data []byte) {
+	sd := snapshotData{Store: map[string]string{}, Dedup: map[string]int64{}}
+	if err := gob.NewDecoder(bytes.NewReader(data)).Decode(&sd); err != nil {
+		panic("kvserver: snapshot is corrupt: " + err.Error())
 	}
-	return sd.Store, sd.Dedup
+	kv.store, kv.dedup, kv.lastApplied = sd.Store, sd.Dedup, sd.Index
 }
 
 func encode(op Op) []byte {
@@ -226,4 +242,16 @@ func decode(data []byte) Op {
 	var op Op
 	gob.NewDecoder(bytes.NewBuffer(data)).Decode(&op)
 	return op
+}
+
+// Describe renders an encoded log command for display.
+func Describe(command []byte) string {
+	if len(command) == 0 {
+		return "new leader"
+	}
+	op := decode(command)
+	if op.Type == "PUT" {
+		return "PUT " + op.Key + "=" + op.Value
+	}
+	return op.Type + " " + op.Key
 }

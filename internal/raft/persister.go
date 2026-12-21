@@ -2,6 +2,7 @@ package raft
 
 import (
 	"os"
+	"path/filepath"
 	"sync"
 )
 
@@ -48,6 +49,13 @@ func (ps *Persister) ReadSnapshot() []byte {
 	return clone(ps.snapshot)
 }
 
+// Clone copies the stored state, which is what a restarted node finds on disk.
+func (ps *Persister) Clone() *Persister {
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	return &Persister{raftState: clone(ps.raftState), snapshot: clone(ps.snapshot)}
+}
+
 func clone(b []byte) []byte {
 	if b == nil {
 		return nil
@@ -57,54 +65,93 @@ func clone(b []byte) []byte {
 	return c
 }
 
-// FilePersister writes state atomically to disk.
+// FilePersister writes state durably to disk. A node that cannot persist must not
+// keep voting or acknowledging entries, so I/O failures panic.
 type FilePersister struct {
-	mu   sync.Mutex
-	path string
+	mu        sync.Mutex
+	path      string
+	stateSize int
 }
 
 func NewFilePersister(path string) *FilePersister {
-	return &FilePersister{path: path}
+	fp := &FilePersister{path: path}
+	fp.stateSize = len(readFile(path + ".raft"))
+	return fp
 }
 
 func (fp *FilePersister) SaveRaftState(state []byte) {
 	fp.mu.Lock()
 	defer fp.mu.Unlock()
 	writeAtomic(fp.path+".raft", state)
+	fp.stateSize = len(state)
 }
 
 func (fp *FilePersister) ReadRaftState() []byte {
 	fp.mu.Lock()
 	defer fp.mu.Unlock()
-	data, _ := os.ReadFile(fp.path + ".raft")
-	return data
+	return readFile(fp.path + ".raft")
 }
 
 func (fp *FilePersister) RaftStateSize() int {
-	return len(fp.ReadRaftState())
+	fp.mu.Lock()
+	defer fp.mu.Unlock()
+	return fp.stateSize
 }
 
+// SaveStateAndSnapshot writes the snapshot before the trimmed log. After a crash
+// between the two, the old log is replayed over the newer snapshot, and the state
+// machine skips the entries the snapshot already covers. The other order would
+// lose the trimmed entries.
 func (fp *FilePersister) SaveStateAndSnapshot(state, snapshot []byte) {
 	fp.mu.Lock()
 	defer fp.mu.Unlock()
-	writeAtomic(fp.path+".raft", state)
 	writeAtomic(fp.path+".snap", snapshot)
+	writeAtomic(fp.path+".raft", state)
+	fp.stateSize = len(state)
 }
 
 func (fp *FilePersister) ReadSnapshot() []byte {
 	fp.mu.Lock()
 	defer fp.mu.Unlock()
-	data, _ := os.ReadFile(fp.path + ".snap")
+	return readFile(fp.path + ".snap")
+}
+
+func readFile(path string) []byte {
+	data, err := os.ReadFile(path)
+	if err != nil && !os.IsNotExist(err) {
+		panic("raft: read persisted state: " + err.Error())
+	}
 	return data
 }
 
-// writeAtomic writes to a .tmp file then renames over the target (atomic on POSIX; near-atomic on Windows).
+// writeAtomic flushes to a temporary file, then renames it over the target.
 func writeAtomic(path string, data []byte) {
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0644); err != nil {
-		return
+	if err := func() error {
+		f, err := os.Create(path + ".tmp")
+		if err != nil {
+			return err
+		}
+		if _, err = f.Write(data); err == nil {
+			err = f.Sync()
+		}
+		if cerr := f.Close(); err == nil {
+			err = cerr
+		}
+		if err != nil {
+			return err
+		}
+		if err := os.Rename(path+".tmp", path); err != nil {
+			return err
+		}
+		// Make the rename itself durable. Not every OS can sync a directory.
+		if d, err := os.Open(filepath.Dir(path)); err == nil {
+			_ = d.Sync()
+			_ = d.Close()
+		}
+		return nil
+	}(); err != nil {
+		panic("raft: persist state: " + err.Error())
 	}
-	os.Rename(tmp, path)
 }
 
 // IPersister is the interface both Persister and FilePersister satisfy.

@@ -35,13 +35,17 @@ func (rf *Raft) logSlice(from, to int64) []LogEntry {
 	return result
 }
 
-// trimLogBefore discards entries up to and including absoluteIndex.
-func (rf *Raft) trimLogBefore(absoluteIndex int64) {
-	offset := absoluteIndex - rf.lastSnapshotIndex
-	newLog := make([]LogEntry, 1, int64(len(rf.log))-offset+1)
-	newLog[0] = LogEntry{Term: rf.lastSnapshotTerm, Index: rf.lastSnapshotIndex}
-	newLog = append(newLog, rf.log[offset+1:]...)
+// compactTo discards entries up to and including index. It moves the snapshot
+// boundary together with the log, because every other helper derives its offset
+// from lastSnapshotIndex.
+func (rf *Raft) compactTo(index, term int64) {
+	newLog := []LogEntry{{Term: term, Index: index}} // sentinel
+	if index < rf.lastLogIndex() {
+		newLog = append(newLog, rf.log[index-rf.lastSnapshotIndex+1:]...)
+	}
 	rf.log = newLog
+	rf.lastSnapshotIndex = index
+	rf.lastSnapshotTerm = term
 }
 
 func min64(a, b int64) int64 {

@@ -1,6 +1,6 @@
 syntax = "proto3";
 package raft;
-option go_package = "github.com/yourname/raft-kv/proto/raftpb";
+option go_package = "github.com/rahul-challa/Raft-KV-Store/proto/raftpb";
 
 message RequestVoteArgs {
   int64 term           = 1;

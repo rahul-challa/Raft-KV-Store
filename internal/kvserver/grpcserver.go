@@ -3,7 +3,7 @@ package kvserver
 import (
 	"net"
 
-	kvpb "github.com/yourname/raft-kv/proto/kvpb"
+	kvpb "github.com/rahul-challa/Raft-KV-Store/proto/kvpb"
 	"google.golang.org/grpc"
 )
 

@@ -1,16 +1,15 @@
 package tests
 
 import (
-	"fmt"
 	"net"
 	"sync"
 	"testing"
 	"time"
 
-	"github.com/yourname/raft-kv/internal/kvserver"
-	"github.com/yourname/raft-kv/internal/raft"
-	kvpb "github.com/yourname/raft-kv/proto/kvpb"
-	raftpb "github.com/yourname/raft-kv/proto/raftpb"
+	"github.com/rahul-challa/Raft-KV-Store/internal/kvserver"
+	"github.com/rahul-challa/Raft-KV-Store/internal/raft"
+	kvpb "github.com/rahul-challa/Raft-KV-Store/proto/kvpb"
+	raftpb "github.com/rahul-challa/Raft-KV-Store/proto/raftpb"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 )
@@ -43,12 +42,14 @@ func startCluster(t *testing.T, n int) *Cluster {
 	t.Helper()
 	c := &Cluster{t: t, n: n}
 
-	// Pre-allocate addresses.
+	// Bind every port up front so nothing else can take one before the node starts.
+	raftLis := make([]net.Listener, n)
+	kvLis := make([]net.Listener, n)
 	raftAddrs := make([]string, n)
 	kvAddrs := make([]string, n)
 	for i := 0; i < n; i++ {
-		raftAddrs[i] = freeAddr(t)
-		kvAddrs[i] = freeAddr(t)
+		raftLis[i], kvLis[i] = listen(t, "127.0.0.1:0"), listen(t, "127.0.0.1:0")
+		raftAddrs[i], kvAddrs[i] = raftLis[i].Addr().String(), kvLis[i].Addr().String()
 	}
 
 	c.nodes = make([]*node, n)
@@ -78,7 +79,7 @@ func startCluster(t *testing.T, n int) *Cluster {
 
 	// Start each node.
 	for i := 0; i < n; i++ {
-		c.nodes[i] = c.startNode(i, raftAddrs[i], kvAddrs[i])
+		c.nodes[i] = c.startNode(i, raftLis[i], kvLis[i], raft.NewPersister())
 	}
 
 	// Wait for a leader to be elected.
@@ -86,8 +87,7 @@ func startCluster(t *testing.T, n int) *Cluster {
 	return c
 }
 
-func (c *Cluster) startNode(id int, raftAddr, kvAddr string) *node {
-	persister := raft.NewPersister()
+func (c *Cluster) startNode(id int, raftLis, kvLis net.Listener, persister *raft.Persister) *node {
 	applyCh := make(chan raft.ApplyMsg, 256)
 
 	rf := raft.NewRaft(c.peerClients[id], id, persister, applyCh)
@@ -100,8 +100,8 @@ func (c *Cluster) startNode(id int, raftAddr, kvAddr string) *node {
 	kvGrpc := grpc.NewServer()
 	kvpb.RegisterKVServiceServer(kvGrpc, kv)
 
-	startGRPC(c.t, raftGrpc, raftAddr)
-	startGRPC(c.t, kvGrpc, kvAddr)
+	go raftGrpc.Serve(raftLis)
+	go kvGrpc.Serve(kvLis)
 
 	return &node{
 		rf:        rf,
@@ -109,18 +109,32 @@ func (c *Cluster) startNode(id int, raftAddr, kvAddr string) *node {
 		raftSrv:   raftSrv,
 		raftGrpc:  raftGrpc,
 		kvGrpc:    kvGrpc,
-		raftAddr:  raftAddr,
-		kvAddr:    kvAddr,
+		raftAddr:  raftLis.Addr().String(),
+		kvAddr:    kvLis.Addr().String(),
 		persister: persister,
 	}
 }
 
-func startGRPC(t *testing.T, s *grpc.Server, addr string) {
-	lis, err := net.Listen("tcp", addr)
-	if err != nil {
-		t.Fatalf("listen %s: %v", addr, err)
+// listen retries because a restarted node reclaims the port it just released.
+func listen(t *testing.T, addr string) net.Listener {
+	t.Helper()
+	var err error
+	for i := 0; i < 50; i++ {
+		var lis net.Listener
+		if lis, err = net.Listen("tcp", addr); err == nil {
+			return lis
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
-	go s.Serve(lis)
+	t.Fatalf("listen %s: %v", addr, err)
+	return nil
+}
+
+// restart brings a killed node back with only what it had persisted.
+func (c *Cluster) restart(i int, killed *node) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.nodes[i] = c.startNode(i, listen(c.t, killed.raftAddr), listen(c.t, killed.kvAddr), killed.persister.Clone())
 }
 
 func (c *Cluster) client() *kvserver.Client {
@@ -186,17 +200,6 @@ func (c *Cluster) shutdown() {
 	}
 }
 
-func freeAddr(t *testing.T) string {
-	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("freeAddr: %v", err)
-	}
-	addr := l.Addr().String()
-	l.Close()
-	return addr
-}
-
 // waitForNewLeader waits until a different leader than `old` is elected.
 func (c *Cluster) waitForNewLeader(old int, timeout time.Duration) int {
 	deadline := time.Now().Add(timeout)
@@ -243,6 +246,3 @@ func (c *Cluster) nLeaders() int {
 	}
 	return count
 }
-
-// unused helper kept for compilation.
-var _ = fmt.Sprintf

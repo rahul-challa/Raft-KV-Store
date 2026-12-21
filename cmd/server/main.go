@@ -8,10 +8,10 @@ import (
 	"os/signal"
 	"syscall"
 
-	"github.com/yourname/raft-kv/internal/kvserver"
-	"github.com/yourname/raft-kv/internal/raft"
-	"github.com/yourname/raft-kv/internal/transport"
-	raftpb "github.com/yourname/raft-kv/proto/raftpb"
+	"github.com/rahul-challa/Raft-KV-Store/internal/kvserver"
+	"github.com/rahul-challa/Raft-KV-Store/internal/raft"
+	"github.com/rahul-challa/Raft-KV-Store/internal/transport"
+	raftpb "github.com/rahul-challa/Raft-KV-Store/proto/raftpb"
 )
 
 func main() {
@@ -83,5 +83,5 @@ type stringSlice []string
 
 var peerFlag stringSlice
 
-func (s *stringSlice) String() string  { return fmt.Sprintf("%v", *s) }
+func (s *stringSlice) String() string     { return fmt.Sprintf("%v", *s) }
 func (s *stringSlice) Set(v string) error { *s = append(*s, v); return nil }

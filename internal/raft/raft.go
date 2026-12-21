@@ -7,13 +7,13 @@ import (
 	"sync/atomic"
 	"time"
 
-	pb "github.com/yourname/raft-kv/proto/raftpb"
+	pb "github.com/rahul-challa/Raft-KV-Store/proto/raftpb"
 )
 
 type RaftState int32
 
 const (
-	Follower  RaftState = iota
+	Follower RaftState = iota
 	Candidate
 	Leader
 )
@@ -35,6 +35,7 @@ type ApplyMsg struct {
 	CommandValid  bool
 	Command       []byte
 	CommandIndex  int64
+	CommandTerm   int64
 	SnapshotValid bool
 	Snapshot      []byte
 	SnapshotTerm  int64
@@ -75,6 +76,12 @@ type Raft struct {
 	applyCh   chan ApplyMsg
 	applyCond *sync.Cond
 
+	// Snapshot received from the leader, waiting for the applier to deliver it.
+	pendingSnapshot *ApplyMsg
+
+	// Leader only: when each peer last answered. Used to step down on lost quorum.
+	lastAck []time.Time
+
 	electionTimer   *time.Timer
 	heartbeatTicker *time.Ticker
 }
@@ -89,6 +96,7 @@ func NewRaft(peers []pb.RaftServiceClient, me int, persister IPersister, applyCh
 		log:        []LogEntry{{Term: 0, Index: 0}}, // sentinel
 		nextIndex:  make([]int64, len(peers)),
 		matchIndex: make([]int64, len(peers)),
+		lastAck:    make([]time.Time, len(peers)),
 	}
 	rf.applyCond = sync.NewCond(&rf.mu)
 	rf.readPersist(persister.ReadRaftState())
@@ -109,7 +117,7 @@ func NewRaft(peers []pb.RaftServiceClient, me int, persister IPersister, applyCh
 func (rf *Raft) Start(command []byte) (int64, int64, bool) {
 	rf.mu.Lock()
 	defer rf.mu.Unlock()
-	if rf.state != Leader {
+	if rf.state != Leader || rf.killed() {
 		return -1, rf.currentTerm, false
 	}
 	index := rf.lastLogIndex() + 1
@@ -117,6 +125,7 @@ func (rf *Raft) Start(command []byte) (int64, int64, bool) {
 	rf.log = append(rf.log, entry)
 	rf.persist()
 	rf.sendAppendEntriesToAll()
+	rf.advanceCommitIndex() // commits immediately in a single-node cluster
 	return index, rf.currentTerm, true
 }
 
@@ -127,9 +136,12 @@ func (rf *Raft) GetState() (int64, bool) {
 	return rf.currentTerm, rf.state == Leader
 }
 
-// Kill marks the node as dead.
+// Kill stops the node. applyCh is closed once the applier has exited.
 func (rf *Raft) Kill() {
 	atomic.StoreInt32(&rf.dead, 1)
+	rf.mu.Lock()
+	rf.applyCond.Broadcast()
+	rf.mu.Unlock()
 }
 
 func (rf *Raft) killed() bool {
@@ -140,43 +152,41 @@ func (rf *Raft) signalApplier() {
 	rf.applyCond.Signal()
 }
 
-// applier sends committed entries to applyCh without holding the lock.
+// applier is the only sender on applyCh, so the state machine always sees
+// snapshots and commands in log order. It sends without holding the lock.
 func (rf *Raft) applier() {
-	for !rf.killed() {
+	defer close(rf.applyCh)
+	for {
 		rf.mu.Lock()
-		for rf.lastApplied >= rf.commitIndex && !rf.killed() {
+		for rf.pendingSnapshot == nil && rf.lastApplied >= rf.commitIndex && !rf.killed() {
 			rf.applyCond.Wait()
 		}
 		if rf.killed() {
 			rf.mu.Unlock()
 			return
 		}
-		commitIndex := rf.commitIndex
-		lastApplied := rf.lastApplied
 
 		var msgs []ApplyMsg
-		for i := lastApplied + 1; i <= commitIndex; i++ {
-			if i <= rf.lastSnapshotIndex {
-				continue
-			}
+		if snap := rf.pendingSnapshot; snap != nil {
+			rf.pendingSnapshot = nil
+			rf.lastApplied = max64(rf.lastApplied, snap.SnapshotIndex)
+			msgs = append(msgs, *snap)
+		}
+		for i := rf.lastApplied + 1; i <= rf.commitIndex; i++ {
 			e := rf.logAt(i)
 			msgs = append(msgs, ApplyMsg{
 				CommandValid: true,
 				Command:      e.Command,
-				CommandIndex: e.Index,
+				CommandIndex: i,
+				CommandTerm:  e.Term,
 			})
 		}
+		rf.lastApplied = max64(rf.lastApplied, rf.commitIndex)
 		rf.mu.Unlock()
 
 		for _, msg := range msgs {
 			rf.applyCh <- msg
 		}
-
-		rf.mu.Lock()
-		if commitIndex > rf.lastApplied {
-			rf.lastApplied = commitIndex
-		}
-		rf.mu.Unlock()
 	}
 }
 
@@ -208,11 +218,36 @@ func (rf *Raft) readPersist(data []byte) {
 	}
 	var ps persistState
 	if err := gob.NewDecoder(bytes.NewBuffer(data)).Decode(&ps); err != nil {
-		return
+		// Continuing with empty state could make this node vote twice in a term.
+		panic("raft: persisted state is corrupt: " + err.Error())
 	}
 	rf.currentTerm = ps.CurrentTerm
 	rf.votedFor = ps.VotedFor
 	rf.log = ps.Log
 	rf.lastSnapshotIndex = ps.LastSnapshotIndex
 	rf.lastSnapshotTerm = ps.LastSnapshotTerm
+}
+
+// Status is a point-in-time view of a node, for monitoring and the demo.
+type Status struct {
+	Term          int64
+	State         RaftState
+	CommitIndex   int64
+	LastApplied   int64
+	LastLogIndex  int64
+	SnapshotIndex int64
+	Tail          []LogEntry // most recent entries still in the log
+}
+
+// Status returns the node's current state with up to tail of its latest entries.
+func (rf *Raft) Status(tail int) Status {
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
+	last := rf.lastLogIndex()
+	from := max64(rf.lastSnapshotIndex+1, last-int64(tail)+1)
+	return Status{
+		Term: rf.currentTerm, State: rf.state, CommitIndex: rf.commitIndex,
+		LastApplied: rf.lastApplied, LastLogIndex: last, SnapshotIndex: rf.lastSnapshotIndex,
+		Tail: rf.logSlice(from, last+1),
+	}
 }

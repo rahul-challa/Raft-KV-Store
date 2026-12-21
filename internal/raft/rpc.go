@@ -4,7 +4,7 @@ import (
 	"context"
 	"net"
 
-	pb "github.com/yourname/raft-kv/proto/raftpb"
+	pb "github.com/rahul-challa/Raft-KV-Store/proto/raftpb"
 	"google.golang.org/grpc"
 )
 
