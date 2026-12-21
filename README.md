@@ -1,13 +1,16 @@
 # Raft KV Store
 
-A fault-tolerant, linearizable distributed key-value store built from scratch in Go.
-A cluster of nodes reaches consensus using the [Raft](https://raft.github.io/raft.pdf)
-algorithm. Any node accepts client requests; they are forwarded to the current leader,
-replicated to a majority, and then acknowledged — with automatic failover if the leader
-crashes.
+[![CI](https://github.com/rahul-challa/Raft-KV-Store/actions/workflows/ci.yml/badge.svg)](https://github.com/rahul-challa/Raft-KV-Store/actions/workflows/ci.yml)
 
-This is architecturally identical to [etcd](https://github.com/etcd-io/etcd), the
-backing store for Kubernetes.
+A fault-tolerant, linearizable key-value store in Go, built on a from-scratch
+implementation of the [Raft](https://raft.github.io/raft.pdf) consensus algorithm.
+Every write is replicated to a majority of nodes before it is acknowledged, and the
+cluster elects a new leader by itself when the current one fails.
+
+**[Try the live demo](https://rahulchalla.com/Raft-KV-Store/)**: crash or cut off nodes in
+a five-node cluster and watch it recover. The demo is this repository's Raft and KV code
+compiled to WebAssembly, running in your browser over a simulated network. The server
+version uses gRPC.
 
 ---
 
@@ -15,13 +18,22 @@ backing store for Kubernetes.
 
 | Feature | Detail |
 |---|---|
-| Leader election | Randomised election timeouts (150–300 ms); ~200 ms typical failover |
+| Leader election | Randomised 150–300 ms timeouts; a leader that loses its majority steps down |
 | Log replication | AppendEntries with fast log conflict resolution (Raft §5.3) |
-| Log compaction | Snapshot + InstallSnapshot; bounded storage under sustained writes |
-| Exactly-once semantics | Client-ID + request-ID deduplication in the KV state machine |
-| Linearizability | Verified with the [Porcupine](https://github.com/anishathalye/porcupine) checker |
-| Durable persistence | Atomic-write file persister; in-memory persister for tests |
-| gRPC transport | Connection pool with per-RPC timeouts; all peer RPCs are non-blocking |
+| Log compaction | Snapshots and InstallSnapshot for followers that fall behind |
+| Retry-safe writes | Session and sequence numbers stop a retried write from applying twice |
+| Linearizability | Randomised fault tests checked with [Porcupine](https://github.com/anishathalye/porcupine) |
+| Durability | State is flushed to disk before a node votes or acknowledges |
+
+### Measured results
+
+All nodes in one process on one 24-thread machine (Go 1.25, Linux container), talking over
+local gRPC with in-memory persistence. Expect different numbers across real machines and disks.
+
+| Measurement | Result |
+|---|---|
+| Failover after a leader crash, 5 nodes, 40 trials | median 172 ms, 95th percentile 246 ms, maximum 364 ms |
+| Writes, 3 nodes, 32 clients | about 600 writes/s, median latency about 50 ms |
 
 ---
 
@@ -31,7 +43,8 @@ backing store for Kubernetes.
 raft-kv/
 ├── cmd/
 │   ├── server/main.go        # Node entry point (Raft + KV gRPC servers)
-│   └── client/main.go        # CLI: get / put / delete
+│   ├── client/main.go        # CLI: get / put / delete
+│   └── demo/main.go          # Browser demo (WebAssembly)
 ├── internal/
 │   ├── raft/
 │   │   ├── raft.go           # Raft struct, applier goroutine, persistence
@@ -45,6 +58,7 @@ raft-kv/
 │   │   ├── server.go         # KV state machine; applies committed Raft entries
 │   │   ├── client.go         # Smart client: leader discovery + retry
 │   │   └── grpcserver.go     # gRPC server adapter for KV RPCs
+│   ├── sim/                  # Whole cluster over a faulty in-memory network + chaos test
 │   └── transport/
 │       └── grpc.go           # gRPC dial + connection pool per peer
 ├── proto/
@@ -58,11 +72,13 @@ raft-kv/
 │   ├── cluster.go            # In-process test cluster harness
 │   ├── election_test.go      # Leader election correctness
 │   ├── replication_test.go   # Log replication under concurrent writes
+│   ├── regression_test.go    # One test per bug found in review
 │   ├── fault_test.go         # Leader crash, minority partition, failover latency
 │   ├── linearizability_test.go # Porcupine linearizability checker
 │   └── snapshot_test.go      # Snapshot + log compaction correctness
-└── benchmarks/
-    └── bench_test.go         # Throughput and failover latency benchmarks
+├── benchmarks/
+│   └── bench_test.go         # Throughput and failover latency benchmarks
+└── web/                      # Demo page and its build script
 ```
 
 ---
@@ -71,23 +87,29 @@ raft-kv/
 
 ### Prerequisites
 
-- Go 1.21+
+- Go 1.25.4+
 - For regenerating protobuf code: `protoc`, `protoc-gen-go`, `protoc-gen-go-grpc`
   (the generated files are already committed so this is optional)
 
 ### Build
 
 ```bash
-git clone https://github.com/YOUR_USERNAME/raft-kv
-cd raft-kv
-
-# Update the module path to match your fork (optional)
-# go mod edit -module github.com/YOUR_USERNAME/raft-kv
-
+git clone https://github.com/rahul-challa/Raft-KV-Store
+cd Raft-KV-Store
 go build ./...
 ```
 
-### Run a 3-node local cluster
+### Run a 3-node cluster with Docker
+
+```bash
+docker compose up --build -d
+go run ./cmd/client put hello world
+docker compose stop node0             # stop any one node
+go run ./cmd/client get hello         # still answers
+docker compose start node0
+```
+
+### Run a 3-node cluster without Docker
 
 Open three terminals:
 
@@ -144,21 +166,21 @@ go run ./cmd/client -servers localhost:8000,localhost:8001,localhost:8002 get he
 while true; do go run ./cmd/client put ts $(date +%s); sleep 0.1; done
 
 # Kill one of the server processes — the cluster re-elects a leader
-# in ~200 ms and writes resume automatically.
+# and writes resume automatically.
 ```
 
 ---
 
 ## Running Tests
 
-The test suite spins up in-process clusters (no external processes needed).
+`go test -race ./...` runs everything. The suite starts its own in-process clusters.
 
 > **Windows note:** Windows Smart App Control blocks executables compiled into
 > `%TEMP%`. Compile the test binary locally first:
 
 ```bash
 # Compile
-go test -c -o ./tests.exe ./tests/
+go test -c -o ./tests.exe ./tests/    # and ./internal/raft, ./internal/sim
 
 # Run all tests
 ./tests.exe --test.run=. --test.v --test.timeout=120s
@@ -184,15 +206,22 @@ On Linux/macOS `go test ./tests/ -v -timeout 120s` works directly.
 | `TestReplicationBasic` | Put → Get round-trip on 3 nodes |
 | `TestReplicationDelete` | Delete removes key across cluster |
 | `TestReplicationConcurrent` | 5 clients × 20 ops concurrent writes |
-| `TestReplicationAfterFollowerRestart` | Lagging follower catches up after restart |
+| `TestReplicationAfterFollowerRestart` | A restarted follower recovers its state, catches up and counts towards the majority |
 | `TestFaultLeaderCrashNoLoss` | Writes before and after crash both survive |
-| `TestFaultFailoverLatency` | Failover completes in ≤ 300 ms |
+| `TestFaultFailoverLatency` | Failover completes within 1 s, and logs the time taken |
 | `TestFaultMinorityPartitionWrites` | Cluster accepts writes with minority down |
 | `TestFaultSequentialCrashes` | Two sequential crashes, all data survives |
 | `TestLinearizability` | 5 clients × 50 ops verified by Porcupine |
 | `TestLinearizabilityUnderFaults` | Same but with a mid-flight leader crash |
 | `TestSnapshotBasic` | Reads correct after log is compacted |
 | `TestSnapshotNewWritesAfterCompaction` | Overwrites and new writes correct post-snapshot |
+| `TestChaosLinearizability` | 6 clients during random crashes, restarts, network cuts and compaction: history is linearizable and replicas converge |
+| `TestOverwrittenWriteIsNotAcknowledged` | A write replaced by a new leader is never reported as successful |
+| `TestFullRestartRecoversWithoutNewWrites` | After all nodes restart, committed data returns with no new writes |
+| `TestSingleNodeCluster` | A one-node cluster elects itself and commits |
+| `TestSeparateCLIProcessesAreNotDeduplicated` | Separate CLI runs are not mistaken for retries |
+| `TestSnapshotTrimsLogAndKeepsIndexes` | Compaction removes entries without shifting the rest |
+| `TestDelayedAppendAfterSnapshot` | A late message overlapping a snapshot is ignored |
 
 ### Benchmarks
 
@@ -209,7 +238,7 @@ go test -c -o ./bench.exe ./benchmarks/
 Client
   │  gRPC (Get/Put/Delete)
   ▼
-KVServer ──────────────────────────────────────────────
+KVServer ───────────────────────────────────────
   │  Start(command)                apply(ApplyMsg)  │
   ▼                                        ▲        │
 Raft ─── AppendEntries ──► Peers    applyCh        │
@@ -226,18 +255,18 @@ Raft ─── AppendEntries ──► Peers    applyCh        │
 4. The **applier goroutine** reads committed entries from the channel and sends them to
    the KV state machine.
 5. **KVServer** applies the op, looks up the waiting RPC handler by log index, and
-   returns the result to the client.
+   returns the result to the client, unless a different leader's entry was committed at
+   that index. In that case the client retries.
 
-### Exactly-once delivery
+### Retries
 
-Every client request carries a `(clientID, requestID)` pair. The KV server tracks the
-last applied `requestID` per client. If a request is retried (e.g., after a timeout
-during failover) and has already been applied, the response is returned immediately
-without re-applying the mutation.
+Each client has a random session ID and numbers its requests. The state machine remembers
+the highest number applied per session, so a write retried after a timeout or failover is
+applied once, even if an old copy arrives late.
 
 ### Log compaction
 
-When `persister.RaftStateSize()` exceeds the threshold (default 8 MB), the KV server
+When `persister.RaftStateSize()` exceeds the threshold (default 1 MB), the KV server
 serialises its entire key-value map + dedup table to a snapshot and calls
 `Raft.Snapshot(index, data)`. Raft truncates the log prefix and saves the snapshot
 atomically. If a follower falls so far behind that the leader no longer has the needed
@@ -262,18 +291,26 @@ YAML. Relevant flags for `cmd/server`:
 
 ## Implementation Notes
 
-**Why no no-op entry after election?**
-New writes from clients naturally play the same role: the first current-term entry
-committed by the new leader piggybacks the commit of any previous-term entries.
+**Why does a new leader write an empty entry?**
+A leader can only directly commit entries from its own term. The empty entry commits
+whatever earlier terms left behind, so a restarted cluster recovers without waiting for a
+client to write.
 
 **Why 150 ms RPC timeout?**
 Election timeout is 150–300 ms. An RPC to a dead peer must fail fast enough that the
 leader can still send successful heartbeats within the timeout window.
 
-**Deadlock hazard (fixed):**
-`InstallSnapshot` releases `rf.mu` *before* sending on `applyCh`. If it held the lock,
-the KV applier draining the channel would call back into `rf.Snapshot → rf.mu.Lock()`
-and deadlock.
+**Why does only one goroutine send on `applyCh`?**
+`InstallSnapshot` hands its snapshot to the applier goroutine. Sending it directly could
+place it between older commands that the applier is still delivering.
+
+### Known limits
+
+- Each log change saves the whole uncompacted log. An append-only log file would be faster.
+- Reads go through the log, so they cost as much as writes.
+- Cluster membership is fixed at start-up.
+- Session records are kept forever, so memory grows with the number of clients.
+- Connections are not encrypted or authenticated. Run it on a trusted network.
 
 ---
 
