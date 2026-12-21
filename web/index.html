@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Raft KV Store: live cluster</title>
+<meta name="description" content="A five-node Raft cluster written in Go, running in your browser. Crash the leader and watch the others elect a new one.">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><circle cx='8' cy='8' r='6' fill='%230f766e'/></svg>">
+<style>
+:root{--bg:#f4f6f5;--card:#fff;--ink:#17211f;--mute:#5a6865;--line:#d5dcda;--lead:#0f766e;--leadbg:#e3f3f0;--warn:#a15c07;--bad:#b42318;--mono:ui-monospace,SFMono-Regular,Consolas,monospace}
+@media(prefers-color-scheme:dark){:root{--bg:#101615;--card:#18211f;--ink:#e6edeb;--mute:#9aa9a5;--line:#2d3a37;--lead:#4fc3b5;--leadbg:#17332f;--warn:#e0a251;--bad:#f08a7f}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,sans-serif}
+main{max-width:1160px;margin:0 auto;padding:32px 16px 48px}
+h1{font-size:1.75rem;line-height:1.2;margin:0 0 8px}h2{font-size:1rem;margin:0 0 8px}
+p{margin:0 0 12px;max-width:68ch}a{color:var(--lead)}.mute{color:var(--mute)}
+#banner{margin:20px 0 12px;padding:12px 16px;border-left:4px solid var(--lead);background:var(--card);font-weight:600}
+#banner.bad{border-color:var(--bad)}
+#nodes{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:12px}
+.node{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:12px;min-width:0}
+.node.leader{border-color:var(--lead);background:var(--leadbg)}.node.down{border-style:dashed}
+.node.down dl,.node.down ol{opacity:.45}
+.head{display:flex;justify-content:space-between;gap:6px;align-items:baseline;font-weight:650}
+.role{font-size:.8rem;color:var(--mute)}.leader .role{color:var(--lead)}.down .role{color:var(--bad)}.cut .role{color:var(--warn)}
+dl{display:grid;grid-template-columns:1fr auto;gap:2px 8px;margin:8px 0;font-size:.85rem}dt{color:var(--mute)}dd{margin:0;font-variant-numeric:tabular-nums}
+ol{list-style:none;margin:0 0 10px;padding:6px 0 0;border-top:1px solid var(--line);height:7.6rem;font:.75rem/1.45rem var(--mono)}
+ol li{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}ol li.open{color:var(--warn)}
+button,input{font:inherit;border-radius:6px;border:1px solid var(--line);padding:7px 12px;background:var(--card);color:var(--ink);min-width:0}
+button{cursor:pointer}button:hover{border-color:var(--lead)}:focus-visible{outline:2px solid var(--lead);outline-offset:2px}
+.primary{background:var(--lead);border-color:var(--lead);color:var(--bg)}
+.row{display:flex;gap:8px;flex-wrap:wrap}.node .row button{flex:1 1 auto;font-size:.8rem;padding:5px 6px}
+#panels{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:12px}
+.panel{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:16px;min-width:0}
+.panel input{flex:1 1 110px}.panel .row{margin-bottom:10px}
+#events{height:12rem;overflow:auto;font-size:.875rem;margin:0;padding:0;list-style:none}#events time{color:var(--mute);font:.75rem var(--mono);margin-right:8px}
+#store{font:.8rem/1.6 var(--mono);overflow-wrap:anywhere;max-height:7rem;overflow:auto}
+footer{margin-top:24px;font-size:.9rem;color:var(--mute)}
+@media(max-width:960px){#nodes{grid-template-columns:repeat(auto-fit,minmax(180px,1fr))}#panels{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<main>
+<h1>Raft KV Store</h1>
+<p>Five replicas of a key-value store agree on every write using the Raft consensus algorithm. Crash the leader and the others elect a new one, with no confirmed write lost.</p>
+<p class="mute">This is the project's Go code compiled to WebAssembly. The cluster runs entirely in your browser over a simulated network; the <a href="https://github.com/rahul-challa/Raft-KV-Store">server version</a> uses gRPC.</p>
+<div id="banner" role="status">Loading the cluster…</div>
+<div class="row" style="margin-bottom:12px"><button class="primary" id="crash" disabled>Crash the leader</button><button id="cut" disabled>Cut off the leader's network</button><button id="heal" disabled>Restore all nodes</button></div>
+<div id="nodes"></div>
+<div id="panels">
+<section class="panel"><h2>Read and write</h2>
+<form class="row" id="form"><input id="key" aria-label="Key" placeholder="Key" value="city" required maxlength="40"><input id="val" aria-label="Value" placeholder="Value" value="Riverside" maxlength="60"><button class="primary">Put</button><button type="button" id="get">Get</button><button type="button" id="del">Delete</button><button type="button" id="many">Write 20 keys</button></form>
+<h2>Data on the leader</h2><div id="store" class="mute">Empty</div></section>
+<section class="panel"><h2>Events</h2><ul id="events"></ul></section>
+</div>
+<footer>In each log, <span style="color:var(--warn)">amber</span> entries are not yet known to be committed on that node. Keep this tab visible: browsers slow timers in background tabs, which triggers extra elections.</footer>
+</main>
+<script src="wasm_exec.js"></script>
+<script>
+const $=id=>document.getElementById(id),el=(t,c,x)=>{const e=document.createElement(t);if(c)e.className=c;if(x!=null)e.textContent=x;return e};
+let nodes=[],leader=-1,lostAt=0,ready=false;
+function log(t){const li=el('li'),tm=el('time','',new Date().toLocaleTimeString([],{hour12:false}));li.append(tm,t);$('events').prepend(li);while($('events').children.length>60)$('events').lastChild.remove()}
+const cards=[...Array(5)].map((_,i)=>{const c=el('article','node'),h=el('div','head'),role=el('span','role'),dl=el('dl'),ol=el('ol'),r=el('div','row'),k=el('button'),n=el('button');
+ h.append(el('span','','Node '+(i+1)),role);const dd={};for(const [key,label] of [['term','Term'],['commit','Committed'],['snapshot','Compacted to']]){dl.append(el('dt','',label),dd[key]=el('dd'))}
+ k.onclick=()=>nodes[i].up?crash(i):(raft.restart(i),log(`Node ${i+1} restarted`));n.onclick=()=>cut(i,!nodes[i].isolated);k.disabled=n.disabled=true;
+ r.append(k,n);c.append(h,dl,ol,r);$('nodes').append(c);return{c,role,dd,ol,k,n}});
+function crash(i){if(i===leader)lostAt=performance.now();raft.kill(i);log(`Node ${i+1} crashed`)}
+function cut(i,on){if(on&&i===leader)lostAt=performance.now();raft.isolate(i,on);log(`Node ${i+1} ${on?'cut off from the other nodes':'reconnected'}`)}
+function tick(){
+ nodes=JSON.parse(raft.status());
+ let l=-1;nodes.forEach((n,i)=>{if(n.up&&!n.isolated&&n.role==='leader'&&(l<0||n.term>nodes[l].term))l=i});
+ if(l>=0&&l!==leader){log(`Node ${l+1} became leader in term ${nodes[l].term}`+(lostAt?`, ${Math.round(performance.now()-lostAt)} ms after the old leader was lost`:''));lostAt=0}
+ leader=l;
+ const linked=nodes.filter(n=>n.up&&!n.isolated).length,b=$('banner');
+ b.className=l<0?'bad':'';
+ b.textContent=l>=0?`Node ${l+1} is leading. ${linked} of 5 nodes connected.`:linked<3?`No leader: only ${linked} of 5 nodes are connected and 3 are needed, so writes are refused.`:'Electing a leader…';
+ nodes.forEach((n,i)=>{const k=cards[i];k.c.className='node'+(!n.up?' down':n.isolated?' cut':n.role==='leader'?' leader':'');
+  k.role.textContent=!n.up?'crashed':n.isolated?'cut off':n.role;for(const f in k.dd)k.dd[f].textContent=f==='snapshot'&&!n[f]?'–':n[f];
+  k.ol.replaceChildren(...n.log.map(e=>el('li',e.index>n.commit?'open':'',`${e.index} ${e.text}`)));
+  k.k.textContent=n.up?'Crash':'Restart';k.n.textContent=n.isolated?'Reconnect':'Cut off';k.k.disabled=false;k.n.disabled=!n.up});
+ $('crash').disabled=$('cut').disabled=l<0;$('heal').disabled=nodes.every(n=>n.up&&!n.isolated);
+ if(l>=0){const s=Object.entries(nodes[l].store).sort();$('store').textContent=s.length?s.map(([a,v])=>`${a} = ${v}`).join(', '):'Empty'}
+}
+const fail='no leader confirmed it within 3 s';
+function put(k,v){return new Promise(r=>raft.put(k,v,(e,_,__,ms)=>r([e,ms])))}
+$('form').onsubmit=async ev=>{ev.preventDefault();if(!ready)return;const k=$('key').value,v=$('val').value,[e,ms]=await put(k,v);log(e?`Put ${k}: ${fail}; it may still apply later`:`Put ${k} = ${v}, confirmed in ${ms} ms`)};
+$('get').onclick=()=>{if(!ready)return;const k=$('key').value;raft.get(k,(e,v,f,ms)=>log(e?`Get ${k}: ${fail}`:f?`Get ${k} returned ${v} in ${ms} ms`:`Get ${k}: not found`))};
+$('del').onclick=()=>{if(!ready)return;const k=$('key').value;raft.del(k,(e,_,__,ms)=>log(e?`Delete ${k}: ${fail}; it may still apply later`:`Deleted ${k} in ${ms} ms`))};
+$('many').onclick=async()=>{if(!ready)return;$('many').disabled=true;const t=performance.now(),rs=await Promise.all([...Array(20)].map((_,i)=>put('key'+(i+1),'v'+Math.floor(Math.random()*1000)))),ok=rs.filter(r=>!r[0]).length;log(`${ok} of 20 writes confirmed in ${Math.round(performance.now()-t)} ms`);$('many').disabled=false};
+$('crash').onclick=()=>leader>=0&&crash(leader);$('cut').onclick=()=>leader>=0&&cut(leader,true);
+$('heal').onclick=()=>{nodes.forEach((n,i)=>{raft.restart(i);raft.isolate(i,false)});log('All nodes restored')};
+window.raftReady=()=>{ready=true;log('Cluster of 5 nodes started');tick();setInterval(tick,50)};
+(async()=>{try{const go=new Go(),res=await fetch('raft.wasm.gz');if(!res.ok)throw new Error('HTTP '+res.status);
+ const bytes=await new Response(res.body.pipeThrough(new DecompressionStream('gzip'))).arrayBuffer();
+ const {instance}=await WebAssembly.instantiate(bytes,go.importObject);await go.run(instance);throw new Error('the cluster stopped')}
+ catch(e){$('banner').className='bad';$('banner').textContent='The demo could not run: '+e.message+'. Try a current version of Chrome, Edge, Firefox or Safari.'}})();
+</script>
+</body>
+</html>

@@ -1,0 +1,27 @@
+# A real 3-node cluster over gRPC: docker compose up --build
+services:
+  node0:
+    build: .
+    image: raft-kv
+    command: ["-id", "0", "-raft-addr", ":7000", "-kv-addr", ":8000", "-data-dir", "/data",
+              "-peer", "node0:7000", "-peer", "node1:7000", "-peer", "node2:7000"]
+    ports: ["127.0.0.1:8000:8000"]
+    volumes: ["data0:/data"]
+  node1:
+    build: .
+    image: raft-kv
+    command: ["-id", "1", "-raft-addr", ":7000", "-kv-addr", ":8000", "-data-dir", "/data",
+              "-peer", "node0:7000", "-peer", "node1:7000", "-peer", "node2:7000"]
+    ports: ["127.0.0.1:8001:8000"]
+    volumes: ["data1:/data"]
+  node2:
+    build: .
+    image: raft-kv
+    command: ["-id", "2", "-raft-addr", ":7000", "-kv-addr", ":8000", "-data-dir", "/data",
+              "-peer", "node0:7000", "-peer", "node1:7000", "-peer", "node2:7000"]
+    ports: ["127.0.0.1:8002:8000"]
+    volumes: ["data2:/data"]
+volumes:
+  data0:
+  data1:
+  data2:
