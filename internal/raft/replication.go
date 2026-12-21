@@ -4,7 +4,7 @@ import (
 	"context"
 	"time"
 
-	pb "github.com/yourname/raft-kv/proto/raftpb"
+	pb "github.com/rahul-challa/Raft-KV-Store/proto/raftpb"
 )
 
 const rpcTimeout = 150 * time.Millisecond
@@ -15,6 +15,13 @@ func (rf *Raft) sendHeartbeats() {
 	for range ticker.C {
 		rf.mu.Lock()
 		if rf.state != Leader || rf.killed() {
+			rf.mu.Unlock()
+			return
+		}
+		if !rf.hasQuorumContact() {
+			// Cut off from the majority: stop claiming leadership so clients move on.
+			rf.state = Follower
+			rf.resetElectionTimer()
 			rf.mu.Unlock()
 			return
 		}
@@ -89,6 +96,8 @@ func (rf *Raft) sendAppendEntries(peer int) {
 		return
 	}
 
+	rf.lastAck[peer] = time.Now()
+
 	if reply.Success {
 		newMatch := args.PrevLogIndex + int64(len(args.Entries))
 		if newMatch > rf.matchIndex[peer] {
@@ -110,9 +119,8 @@ func (rf *Raft) sendAppendEntries(peer int) {
 				rf.nextIndex[peer] = reply.ConflictIndex
 			}
 		}
-		if rf.nextIndex[peer] < 1 {
-			rf.nextIndex[peer] = 1
-		}
+		// A reordered reply must not move nextIndex behind what the peer already has.
+		rf.nextIndex[peer] = max64(rf.nextIndex[peer], rf.matchIndex[peer]+1)
 	}
 }
 
@@ -152,6 +160,7 @@ func (rf *Raft) AppendEntries(ctx context.Context, args *pb.AppendEntriesArgs) (
 	}
 	if args.Term > rf.currentTerm {
 		rf.becomeFollower(args.Term)
+		reply.Term = rf.currentTerm
 	}
 	rf.state = Follower
 	rf.resetElectionTimer()
@@ -175,23 +184,33 @@ func (rf *Raft) AppendEntries(ctx context.Context, args *pb.AppendEntriesArgs) (
 	}
 
 	// Append / overwrite entries.
+	changed := false
 	for i, entry := range args.Entries {
 		absIdx := args.PrevLogIndex + int64(i) + 1
+		if absIdx <= rf.lastSnapshotIndex {
+			continue // already committed and compacted here
+		}
 		if absIdx <= rf.lastLogIndex() {
 			if rf.logAt(absIdx).Term != entry.Term {
 				// Truncate conflicting suffix.
 				offset := absIdx - rf.lastSnapshotIndex
 				rf.log = rf.log[:offset]
+				changed = true
 				rf.log = append(rf.log, LogEntry{Term: entry.Term, Index: absIdx, Command: entry.Data})
 			}
 		} else {
+			changed = true
 			rf.log = append(rf.log, LogEntry{Term: entry.Term, Index: absIdx, Command: entry.Data})
 		}
 	}
-	rf.persist()
+	if changed { // heartbeats and duplicates leave nothing new to save
+		rf.persist()
+	}
 
 	if args.LeaderCommit > rf.commitIndex {
-		rf.commitIndex = min64(args.LeaderCommit, rf.lastLogIndex())
+		// Only entries known to match the leader may be committed.
+		lastNew := args.PrevLogIndex + int64(len(args.Entries))
+		rf.commitIndex = max64(rf.commitIndex, min64(args.LeaderCommit, lastNew))
 		rf.signalApplier()
 	}
 

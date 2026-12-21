@@ -6,7 +6,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	pb "github.com/yourname/raft-kv/proto/raftpb"
+	pb "github.com/rahul-challa/Raft-KV-Store/proto/raftpb"
 )
 
 // ticker drives election timeouts. Heartbeats are sent from a separate goroutine
@@ -15,6 +15,10 @@ func (rf *Raft) ticker() {
 	for !rf.killed() {
 		<-rf.electionTimer.C
 		rf.mu.Lock()
+		if rf.killed() {
+			rf.mu.Unlock()
+			return
+		}
 		if rf.state != Leader {
 			rf.startElection()
 		}
@@ -53,6 +57,10 @@ func (rf *Raft) startElection() {
 	}
 
 	votes := int32(1)
+	if int(votes) > len(rf.peers)/2 { // single-node cluster: our own vote is a majority
+		rf.becomeLeader()
+		return
+	}
 	for i := range rf.peers {
 		if i == rf.me {
 			continue
@@ -126,6 +134,25 @@ func (rf *Raft) becomeLeader() {
 	for i := range rf.peers {
 		rf.nextIndex[i] = rf.lastLogIndex() + 1
 		rf.matchIndex[i] = 0
+		rf.lastAck[i] = time.Now()
 	}
+	// A leader may only commit entries from its own term directly. An empty entry
+	// lets it commit everything earlier terms left behind (Raft §8).
+	rf.log = append(rf.log, LogEntry{Term: rf.currentTerm, Index: rf.lastLogIndex() + 1})
+	rf.persist()
+	rf.sendAppendEntriesToAll()
+	rf.advanceCommitIndex()
 	go rf.sendHeartbeats()
+}
+
+// hasQuorumContact reports whether a majority (including this node) answered
+// within the longest election timeout.
+func (rf *Raft) hasQuorumContact() bool {
+	count := 1
+	for i, t := range rf.lastAck {
+		if i != rf.me && time.Since(t) <= ElectionTimeoutMin+ElectionTimeoutRange {
+			count++
+		}
+	}
+	return count > len(rf.peers)/2
 }

@@ -17,5 +17,5 @@ timeouts:
   heartbeat_interval_ms:     50
 
 snapshot:
-  threshold_bytes: 8388608   # 8 MB
+  threshold_bytes: 1048576   # 1 MB
   data_dir: "./data"

@@ -6,10 +6,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/yourname/raft-kv/internal/kvserver"
-	"github.com/yourname/raft-kv/internal/raft"
-	kvpb "github.com/yourname/raft-kv/proto/kvpb"
-	raftpb "github.com/yourname/raft-kv/proto/raftpb"
+	"github.com/rahul-challa/Raft-KV-Store/internal/kvserver"
+	"github.com/rahul-challa/Raft-KV-Store/internal/raft"
+	kvpb "github.com/rahul-challa/Raft-KV-Store/proto/kvpb"
+	raftpb "github.com/rahul-challa/Raft-KV-Store/proto/raftpb"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 )
@@ -34,9 +34,11 @@ func newBenchCluster(b *testing.B, n int) *benchCluster {
 	bc := &benchCluster{n: n}
 	raftAddrs := make([]string, n)
 	kvAddrs := make([]string, n)
+	raftLis := make([]net.Listener, n)
+	kvLis := make([]net.Listener, n)
 	for i := 0; i < n; i++ {
-		raftAddrs[i] = freeAddr(b)
-		kvAddrs[i] = freeAddr(b)
+		raftLis[i], kvLis[i] = listen(b), listen(b)
+		raftAddrs[i], kvAddrs[i] = raftLis[i].Addr().String(), kvLis[i].Addr().String()
 	}
 
 	bc.peerClient = make([][]raftpb.RaftServiceClient, n)
@@ -64,10 +66,8 @@ func newBenchCluster(b *testing.B, n int) *benchCluster {
 		kvGrpc := grpc.NewServer()
 		kvpb.RegisterKVServiceServer(kvGrpc, kv)
 
-		lisRaft, _ := net.Listen("tcp", raftAddrs[i])
-		lisKv, _ := net.Listen("tcp", kvAddrs[i])
-		go raftGrpc.Serve(lisRaft)
-		go kvGrpc.Serve(lisKv)
+		go raftGrpc.Serve(raftLis[i])
+		go kvGrpc.Serve(kvLis[i])
 
 		bc.nodes[i] = &benchNode{rf: rf, kv: kv, raftGrpc: raftGrpc, kvGrpc: kvGrpc}
 	}
@@ -112,9 +112,10 @@ func (bc *benchCluster) shutdown() {
 func BenchmarkPut1Node(b *testing.B) {
 	bc := newBenchCluster(b, 1)
 	defer bc.shutdown()
-	cl := bc.client()
+	b.SetParallelism(4)
 	b.ResetTimer()
 	b.RunParallel(func(pb *testing.PB) {
+		cl := bc.client()
 		i := 0
 		for pb.Next() {
 			cl.Put(fmt.Sprintf("k%d", i), "v")
@@ -128,9 +129,10 @@ func BenchmarkPut1Node(b *testing.B) {
 func BenchmarkPut3Node(b *testing.B) {
 	bc := newBenchCluster(b, 3)
 	defer bc.shutdown()
-	cl := bc.client()
+	b.SetParallelism(4)
 	b.ResetTimer()
 	b.RunParallel(func(pb *testing.PB) {
+		cl := bc.client()
 		i := 0
 		for pb.Next() {
 			cl.Put(fmt.Sprintf("k%d", i), "v")
@@ -176,13 +178,11 @@ func BenchmarkFailover(b *testing.B) {
 	}
 }
 
-func freeAddr(b *testing.B) string {
+func listen(b *testing.B) net.Listener {
 	b.Helper()
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		b.Fatalf("freeAddr: %v", err)
+		b.Fatalf("listen: %v", err)
 	}
-	addr := l.Addr().String()
-	l.Close()
-	return addr
+	return l
 }

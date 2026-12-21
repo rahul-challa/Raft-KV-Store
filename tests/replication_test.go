@@ -71,6 +71,8 @@ func TestReplicationConcurrent(t *testing.T) {
 	}
 }
 
+// A follower that restarts must recover its state and catch up. Killing the other
+// follower afterwards proves it: the cluster then needs the restarted node's copy.
 func TestReplicationAfterFollowerRestart(t *testing.T) {
 	c := startCluster(t, 3)
 	defer c.shutdown()
@@ -78,22 +80,28 @@ func TestReplicationAfterFollowerRestart(t *testing.T) {
 	cl := c.client()
 	cl.Put("x", "1")
 
-	// Kill a non-leader.
 	l := c.leader()
-	victim := (l + 1) % 3
+	victim, other := (l+1)%3, (l+2)%3
+	killed := c.nodes[victim]
 	c.kill(victim)
-
-	// Write while the follower is down.
 	for i := 0; i < 10; i++ {
 		cl.Put(fmt.Sprintf("key%d", i), fmt.Sprintf("val%d", i))
 	}
+	c.restart(victim, killed)
 
-	// Give Raft time to replicate to the surviving majority.
-	time.Sleep(200 * time.Millisecond)
+	deadline := time.Now().Add(3 * time.Second)
+	for c.nodes[victim].kv.Snapshot()["key9"] != "val9" {
+		if time.Now().After(deadline) {
+			t.Fatal("restarted follower did not catch up")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := c.nodes[victim].kv.Snapshot()["x"]; got != "1" {
+		t.Fatalf("x = %q on the restarted follower, want 1", got)
+	}
 
-	// Verify reads.
-	v, found, err := cl.Get("key9")
-	if err != nil || !found || v != "val9" {
+	c.kill(other)
+	if v, found, err := cl.Get("key9"); err != nil || !found || v != "val9" {
 		t.Fatalf("get key9: found=%v val=%q err=%v", found, v, err)
 	}
 }

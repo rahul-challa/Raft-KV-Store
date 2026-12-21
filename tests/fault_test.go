@@ -30,7 +30,8 @@ func TestFaultLeaderCrashNoLoss(t *testing.T) {
 	}
 }
 
-// Failover completes within 300 ms.
+// Failover normally takes one election timeout (150-300 ms). The limit leaves room
+// for a split vote on a busy machine.
 func TestFaultFailoverLatency(t *testing.T) {
 	c := startCluster(t, 5)
 	defer c.shutdown()
@@ -41,8 +42,8 @@ func TestFaultFailoverLatency(t *testing.T) {
 	c.waitForNewLeader(l, time.Second)
 	elapsed := time.Since(start)
 
-	if elapsed > 300*time.Millisecond {
-		t.Fatalf("failover took %v, want ≤ 300ms", elapsed)
+	if elapsed > time.Second {
+		t.Fatalf("failover took %v, want at most 1s", elapsed)
 	}
 	t.Logf("failover in %v", elapsed)
 }

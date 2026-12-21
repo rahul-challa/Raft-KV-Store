@@ -6,9 +6,10 @@ import (
 	"log"
 	"os"
 	"strings"
+	"time"
 
-	"github.com/yourname/raft-kv/internal/kvserver"
-	kvpb "github.com/yourname/raft-kv/proto/kvpb"
+	"github.com/rahul-challa/Raft-KV-Store/internal/kvserver"
+	kvpb "github.com/rahul-challa/Raft-KV-Store/proto/kvpb"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 )
@@ -17,6 +18,7 @@ func main() {
 	var serversFlag string
 	flag.StringVar(&serversFlag, "servers", "localhost:8000,localhost:8001,localhost:8002",
 		"Comma-separated list of KV server addresses")
+	timeout := flag.Duration("timeout", 10*time.Second, "Give up after this long without a leader (0 retries forever)")
 	flag.Parse()
 
 	if flag.NArg() < 2 {
@@ -36,6 +38,7 @@ func main() {
 	}
 
 	c := kvserver.NewClient(clients)
+	c.Timeout = *timeout
 	cmd := strings.ToLower(flag.Arg(0))
 	key := flag.Arg(1)
 

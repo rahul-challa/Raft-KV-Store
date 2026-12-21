@@ -2,9 +2,11 @@ package transport
 
 import (
 	"sync"
+	"time"
 
-	raftpb "github.com/yourname/raft-kv/proto/raftpb"
+	raftpb "github.com/rahul-challa/Raft-KV-Store/proto/raftpb"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/backoff"
 	"google.golang.org/grpc/credentials/insecure"
 )
 
@@ -24,7 +26,13 @@ func (p *Pool) Dial(addr string) (raftpb.RaftServiceClient, error) {
 	if conn, ok := p.conns[addr]; ok {
 		return raftpb.NewRaftServiceClient(conn), nil
 	}
-	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	// The default backoff grows to two minutes, which would leave a restarted node
+	// out of the cluster for that long.
+	retry := backoff.DefaultConfig
+	retry.BaseDelay, retry.MaxDelay = 100*time.Millisecond, time.Second
+	conn, err := grpc.NewClient(addr,
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithConnectParams(grpc.ConnectParams{Backoff: retry, MinConnectTimeout: time.Second}))
 	if err != nil {
 		return nil, err
 	}
